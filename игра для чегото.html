@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Драконий Бег</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1a1f3a; overflow: hidden;
+    font-family: 'Segoe UI', Arial, sans-serif; user-select: none; touch-action: none; }
+  canvas { display: block; }
+  /* Верхняя панель: счёт, рекорд, звук */
+  #hud { position: fixed; top: 12px; left: 0; right: 0; display: flex;
+    justify-content: space-between; align-items: center; padding: 0 16px; pointer-events: none; }
+  #hud span { color: #ffe9a8; font-size: 20px; font-weight: bold;
+    text-shadow: 0 2px 4px rgba(0,0,0,.6); }
+  #soundBtn { pointer-events: auto; cursor: pointer; font-size: 22px;
+    background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.3);
+    border-radius: 8px; padding: 6px 10px; color: #fff; }
+  /* Оверлеи */
+  .overlay { position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+    background: rgba(10,10,30,.75); color: #fff; text-align: center; z-index: 10; }
+  .overlay h1 { font-size: 40px; margin: 0; color: #ffd24a;
+    text-shadow: 0 0 18px rgba(255,180,40,.8); }
+  .overlay p { font-size: 20px; margin: 0; }
+  .overlay button { font-size: 20px; padding: 12px 34px; cursor: pointer;
+    color: #2a1c00; background: #ffd24a; border: none; border-radius: 10px;
+    box-shadow: 0 4px 0 #b8860b; }
+  .overlay button:active { transform: translateY(3px); box-shadow: 0 1px 0 #b8860b; }
+  .hidden { display: none; }
+  #hint { position: fixed; bottom: 14px; width: 100%; text-align: center;
+    color: rgba(255,255,255,.55); font-size: 14px; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud">
+  <span>Счёт: <b id="scoreText">0</b></span>
+  <span>Рекорд: <b id="bestText">0</b></span>
+  <button id="soundBtn" title="Звук">🔊</button>
+</div>
+
+<div class="overlay" id="startScreen">
+  <h1>🐉 Драконий Бег</h1>
+  <p>ПРОБЕЛ / ↑ / клик — прыжок (двойной доступен)<br>↓ — присесть, чтобы проскользить под препятствием</p>
+  <button id="startBtn">Начать игру</button>
+</div>
+
+<div class="overlay hidden" id="overScreen">
+  <h1>Игра окончена!</h1>
+  <p>Ваш счёт: <b id="finalScore">0</b></p>
+  <p>Рекорд: <b id="finalBest">0</b></p>
+  <button id="retryBtn">Играть снова</button>
+</div>
+
+<div id="hint">ПРОБЕЛ / ↑ / Клик — прыжок (двойной доступен) | ↓ — присесть</div>
+
+<script>
+(() => {
+  // ===== Холст =====
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let W, H, groundY;
+
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    groundY = H - 80; // уровень земли
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ===== Звук (Web Audio, без файлов) =====
+  let audioCtx = null, soundOn = localStorage.getItem('dragonSound') !== 'off';
+  function beep(freq, dur = 0.1, type = 'square', vol = 0.12) {
+    if (!soundOn) return;
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = type; o.frequency.value = freq;
+      g.gain.setValueAtTime(vol, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + dur);
+    } catch (e) {}
+  }
+
+  // ===== Состояние =====
+  let state = 'start'; // start | play | over
+  let score = 0, best = +(localStorage.getItem('dragonBest') || 0);
+  let speed, spawnTimer, wings, groundOffset, cloudOffset, mountainOffset;
+
+  // Дракон
+  const dragon = {
+    x: 90, y: 0, w: 66, h: 46,
+    vy: 0, jumps: 0, ducking: false,
+    get hitH() { return this.ducking ? 26 : this.h; } // присевший дракон ниже
+  };
+
+  // Прыжок
+  const GRAVITY = 2400, JUMP_V = -780, MAX_JUMPS = 2;
+
+  let obstacles = [];   // препятствия: ground или air
+  let clouds = [], mountains = [];
+
+  const scoreText = document.getElementById('scoreText');
+  const bestText  = document.getElementById('bestText');
+  const startScreen = document.getElementById('startScreen');
+  const overScreen  = document.getElementById('overScreen');
+  bestText.textContent = best;
+
+  // ===== Фоновые элементы (параллакс) =====
+  function initBackground() {
+    clouds = []; mountains = [];
+    for (let i = 0; i < 6; i++) clouds.push({ x: Math.random() * W, y: 40 + Math.random() * (H * 0.35), s: 0.6 + Math.random() });
+    for (let i = 0; i < 8; i++) mountains.push({ x: i * 180, h: 60 + Math.random() * 90 });
+    groundOffset = cloudOffset = mountainOffset = 0;
+  }
+
+  // ===== Игровой цикл =====
+  function reset() {
+    score = 0; speed = 340; spawnTimer = 1.2; wings = 0;
+    dragon.y = groundY; dragon.vy = 0; dragon.jumps = 0; dragon.ducking = false;
+    obstacles = [];
+    initBackground();
+    scoreText.textContent = 0;
+  }
+
+  function startGame() {
+    reset();
+    state = 'play';
+    startScreen.classList.add('hidden');
+    overScreen.classList.add('hidden');
+    beep(520, .08); beep(700, .1);
+  }
+
+  function gameOver() {
+    state = 'over';
+    if (score > best) { best = score; localStorage.setItem('dragonBest', best); }
+    document.getElementById('finalScore').textContent = Math.floor(score);
+    document.getElementById('finalBest').textContent = best;
+    bestText.textContent = best;
+    overScreen.classList.remove('hidden');
+    beep(160, .4, 'sawtooth', .2);
+  }
+
+  // ===== Спавн препятствий =====
+  function spawn() {
+    // Летящее препятствие требует присесть, наземное — перепрыгнуть
+    const type = Math.random() < 0.3 ? 'air' : 'ground';
+    if (type === 'ground') {
+      const w = 26 + Math.random() * 40, h = 34 + Math.random() * 40;
+      obstacles.push({ type, x: W + 30, y: groundY - h, w, h });
+    } else {
+      // Летит на высоте дракона — нужно присесть
+      const w = 44 + Math.random() * 30, h = 24;
+      obstacles.push({ type, x: W + 30, y: groundY - 120, w, h, bob: Math.random() * 6 });
+    }
+  }
+
+  // ===== Управление =====
+  function jump() {
+    if (state !== 'play') return;
+    if (dragon.jumps < MAX_JUMPS) {
+      dragon.vy = JUMP_V;
+      dragon.jumps++;
+      dragon.ducking = false;
+      beep(dragon.jumps === 1 ? 500 : 650, .09, 'triangle');
+    }
+  }
+
+  window.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') {
+      e.preventDefault();
+      if (state === 'play') jump();
+      else if (state === 'start') startGame();
+      else if (state === 'over') startGame();
+    }
+    if (e.code === 'ArrowDown') { e.preventDefault(); dragon.ducking = true; }
+  });
+  window.addEventListener('keyup', e => {
+    if (e.code === 'ArrowDown') dragon.ducking = false;
+  });
+  canvas.addEventListener('mousedown', () => {
+    if (state === 'play') jump(); else if (state === 'over') startGame();
+  });
+  // Свайпы на мобильных: вверх — прыжок, обычный тап — прыжок
+  let touchStartY = null;
+  canvas.addEventListener('touchstart', e => { touchStartY = e.touches[0].clientY; }, { passive: true });
+  canvas.addEventListener('touchend', e => {
+    if (touchStartY === null) return;
+    const dy = e.changedTouches[0].clientY - touchStartY;
+    if (state !== 'play') { if (state !== 'start') startGame(); }
+    else jump();
+    touchStartY = null;
+  }, { passive: true });
+
+  document.getElementById('startBtn').onclick = startGame;
+  document.getElementById('retryBtn').onclick = startGame;
+  const soundBtn = document.getElementById('soundBtn');
+  function syncSound() { soundBtn.textContent = soundOn ? '🔊' : '🔇'; }
+  soundBtn.onclick = () => {
+    soundOn = !soundOn;
+    localStorage.setItem('dragonSound', soundOn ? 'on' : 'off');
+    syncSound();
+  };
+  syncSound();
+
+  // ===== Обновление =====
+  function update(dt) {
+    const dx = speed * dt;
+
+    // Скорость и счёт растут со временем
+    speed = Math.min(720, 340 + Math.floor(score) * 1.2);
+    score += dt * 10;
+    scoreText.textContent = Math.floor(score);
+
+    // Физика дракона
+    if (dragon.y < groundY || dragon.vy < 0) {
+      dragon.vy += GRAVITY * dt;
+      if (dragon.ducking) dragon.vy += GRAVITY * dt * 1.5; // приседание в воздухе — быстрое падение
+      dragon.y += dragon.vy * dt;
+      if (dragon.y >= groundY) { dragon.y = groundY; dragon.vy = 0; dragon.jumps = 0; }
+    }
+
+    // Параллакс фона
+    groundOffset   = (groundOffset + dx) % 80;
+    cloudOffset    += dx * 0.15;
+    mountainOffset += dx * 0.4;
+
+    // Препятствия
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawn();
+      spawnTimer = Math.max(0.55, 1.4 - score / 900) + Math.random() * 0.5;
+    }
+    for (let i = obstacles.length - 1; i >= 0; i--) {
+      const o = obstacles[i];
+      o.x -= dx;
+      if (o.type === 'air') o.bob += dt * 6;
+      if (o.x + o.w < -40) { obstacles.splice(i, 1); continue; }
+
+      // Хитбокс дракона (с учётом приседания)
+      const dh = dragon.hitH, dy_ = groundY - dh;
+      if (o.x < dragon.x + dragon.w && o.x + o.w > dragon.x &&
+          o.y < dy_ + dh && o.y + o.h > dy_) {
+        gameOver();
+        return;
+      }
+    }
+  }
+
+  // ===== Отрисовка =====
+  function drawBackground() {
+    // Небо — градиент
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#2b2f63'); sky.addColorStop(0.6, '#6a4a8a'); sky.addColorStop(1, '#e08a4a');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+    // Солнце
+    ctx.fillStyle = 'rgba(255,220,140,.9)';
+    ctx.beginPath(); ctx.arc(W * 0.75, H * 0.22, 38, 0, Math.PI * 2); ctx.fill();
+
+    // Облака (медленный слой)
+    ctx.fillStyle = 'rgba(255,255,255,.25)';
+    for (const c of clouds) {
+      const cx = ((c.x - cloudOffset) % (W + 200) + W + 200) % (W + 200) - 100;
+      ctx.beginPath();
+      ctx.ellipse(cx, c.y, 44 * c.s, 14 * c.s, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 30 * c.s, c.y - 8 * c.s, 30 * c.s, 11 * c.s, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Горы (средний слой)
+    ctx.fillStyle = 'rgba(40,30,70,.8)';
+    for (const m of mountains) {
+      const mx = ((m.x - mountainOffset) % (W + 360) + W + 360) % (W + 360) - 180;
+      ctx.beginPath();
+      ctx.moveTo(mx - 130, groundY); ctx.lineTo(mx, groundY - m.h); ctx.lineTo(mx + 130, groundY);
+      ctx.closePath(); ctx.fill();
+    }
+
+    // Земля
+    ctx.fillStyle = '#3a2c1e'; ctx.fillRect(0, groundY, W, H - groundY);
+    ctx.fillStyle = '#57422c';
+    for (let x = -groundOffset; x < W; x += 80) ctx.fillRect(x, groundY, 40, 4);
+  }
+
+  function drawDragon() {
+    const duck = dragon.ducking && dragon.y >= groundY;
+    const h = duck ? 26 : dragon.h;
+    const x = dragon.x, y = dragon.y - h;
+    wings += 0.18; // махание крыльев
+
+    ctx.save();
+    // Тело
+    ctx.fillStyle = '#c0392b'; ctx.strokeStyle = '#7a1f14'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(x + 30, y + h * 0.6, 26, h * 0.42, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    // Хвост
+    ctx.beginPath();
+    ctx.moveTo(x + 52, y + h * 0.55);
+    ctx.quadraticCurveTo(x + 80, y + h * 0.3, x + 88, y + h * 0.75);
+    ctx.quadraticCurveTo(x + 72, y + h * 0.55, x + 52, y + h * 0.72);
+    ctx.fill(); ctx.stroke();
+    // Шея и голова
+    ctx.beginPath();
+    ctx.ellipse(x + 12, y + h * 0.3, 13, 12, -0.4, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(x + 4, y + h * 0.14, 12, 9, -0.25, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    // Рог
+    ctx.beginPath();
+    ctx.moveTo(x + 2, y + h * 0.06); ctx.lineTo(x - 2, y - 6); ctx.lineTo(x + 8, y + h * 0.08);
+    ctx.fillStyle = '#ffd24a'; ctx.fill();
+    // Глаз
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(x + 6, y + h * 0.13, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#000';
+    ctx.beginPath(); ctx.arc(x + 7, y + h * 0.13, 1.4, 0, Math.PI * 2); ctx.fill();
+    // Крыло
+    ctx.fillStyle = '#e67e5a';
+    const flap = Math.sin(wings) * 8;
+    ctx.beginPath();
+    ctx.moveTo(x + 30, y + h * 0.45);
+    ctx.quadraticCurveTo(x + 46, y + h * 0.1 - flap, x + 62, y + h * 0.3 - flap);
+    ctx.quadraticCurveTo(x + 48, y + h * 0.55, x + 30, y + h * 0.6);
+    ctx.fill(); ctx.stroke();
+    // Лапки
+    ctx.strokeStyle = '#7a1f14'; ctx.fillStyle = '#a93226';
+    ctx.fillRect(x + 18, y + h - 4, 14, 5);
+    ctx.fillRect(x + 40, y + h - 4, 14, 5);
+    ctx.restore();
+  }
+
+  function drawObstacles() {
+    for (const o of obstacles) {
+      ctx.save();
+      if (o.type === 'ground') {
+        // Скала
+        ctx.fillStyle = '#6d5b3f'; ctx.strokeStyle = '#40331f'; ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(o.x, groundY);
+        ctx.lineTo(o.x + o.w * 0.2, o.y + o.h * 0.25);
+        ctx.lineTo(o.x + o.w * 0.55, o.y);
+        ctx.lineTo(o.x + o.w, groundY);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      } else {
+        // Летучая мышь — машет крыльями
+        const cy = o.y + Math.sin(o.bob) * 6;
+        ctx.fillStyle = '#2c1a4a';
+        const flap = Math.sin(o.bob * 2) * 8;
+        ctx.beginPath();
+        ctx.moveTo(o.x + o.w / 2, cy + o.h / 2);
+        ctx.quadraticCurveTo(o.x - 4, cy - flap, o.x - 10, cy + o.h / 2);
+        ctx.quadraticCurveTo(o.x + o.w / 2, cy + o.h + 2, o.x + o.w + 10, cy + o.h / 2);
+        ctx.quadraticCurveTo(o.x + o.w + 4, cy - flap, o.x + o.w / 2, cy + o.h / 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff5252';
+        ctx.fillRect(o.x + o.w / 2 - 2, cy + 4, 4, 4);
+      }
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    drawBackground();
+    drawObstacles();
+    drawDragon();
+  }
+
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    if (state === 'play') update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
