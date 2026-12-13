@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Защита Короля</title>
+<style>
+  body { margin: 0; background: #1a1a1a; color: #eee; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; }
+  canvas { background: #3a5f3a; border: 2px solid #444; cursor: crosshair; display: block; }
+  .panel { width: 604px; padding: 10px; background: #2a2a2a; display: flex; justify-content: space-between; align-items: center; box-sizing: border-box; }
+  button { padding: 8px 12px; background: #444; color: #fff; border: 1px solid #666; cursor: pointer; font-size: 14px; }
+  button:hover { background: #555; }
+  button.active { background: #666; border-color: #aaa; }
+  .tower-btn { display: flex; flex-direction: column; align-items: center; font-size: 12px; min-width: 70px; }
+  .stats { font-size: 16px; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<div class="panel">
+  <div class="stats">
+    Золото: <span id="gold">200</span> | 
+    HP Короля: <span id="hp">100</span> | 
+    Волна: <span id="wave">0</span>
+  </div>
+  <button id="startBtn">Начать волну</button>
+  <button id="restartBtn" style="display:none;">Заново</button>
+</div>
+
+<canvas id="game" width="600" height="400"></canvas>
+
+<div class="panel">
+  <button class="tower-btn" data-type="archer">Лучник<br>50g</button>
+  <button class="tower-btn" data-type="mage">Маг<br>100g</button>
+  <button class="tower-btn" data-type="catapult">Катапульта<br>150g</button>
+  <button id="sellBtn" style="display:none;">Продать башню</button>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TILE = 40;
+
+const MAP = [
+  [0,0,0,0,0,0,0,0,0,0,1,1,1,1,2],
+  [0,0,0,0,0,0,0,0,0,0,1,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,1,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,1,0,0,0,0],
+  [1,1,1,1,1,1,1,1,1,1,1,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+];
+
+const WAYPOINTS = [
+  {x: -20, y: 200},
+  {x: 420, y: 200},
+  {x: 420, y: 20},
+  {x: 580, y: 20}
+];
+
+const TOWER_DEFS = {
+  archer: { cost: 50, range: 120, damage: 15, rate: 400, color: '#2e8b57', projColor: '#fff', projSpeed: 6, aoe: 0 },
+  mage: { cost: 100, range: 100, damage: 40, rate: 1200, color: '#8a2be2', projColor: '#ff00ff', projSpeed: 4, aoe: 45 },
+  catapult: { cost: 150, range: 140, damage: 100, rate: 2500, color: '#8b4513', projColor: '#555', projSpeed: 3, aoe: 60 }
+};
+
+const ENEMY_DEFS = {
+  goblin: { hp: 40, speed: 1.5, reward: 10, color: '#90ee90', radius: 8 },
+  orc: { hp: 120, speed: 1.0, reward: 25, color: '#006400', radius: 12 },
+  troll: { hp: 350, speed: 0.6, reward: 60, color: '#808080', radius: 16 }
+};
+
+let gold = 200, kingHP = 100, wave = 0;
+let enemies = [], towers = [], projectiles = [];
+let selectedTowerType = null, selectedTower = null;
+let waveActive = false, spawnQueue = [], spawnTimer = 0;
+let gameOver = false, lastTime = 0;
+
+class Enemy {
+  constructor(type, hpMult) {
+    const def = ENEMY_DEFS[type];
+    this.type = type;
+    this.x = WAYPOINTS[0].x; this.y = WAYPOINTS[0].y;
+    this.hp = def.hp * hpMult; this.maxHp = this.hp;
+    this.speed = def.speed; this.reward = def.reward;
+    this.color = def.color; this.radius = def.radius;
+    this.wpIndex = 1; this.dead = false; this.reachedEnd = false;
+  }
+  update() {
+    if (this.wpIndex >= WAYPOINTS.length) { this.reachedEnd = true; return; }
+    const target = WAYPOINTS[this.wpIndex];
+    const dx = target.x - this.x, dy = target.y - this.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < this.speed) { this.x = target.x; this.y = target.y; this.wpIndex++; }
+    else { this.x += (dx / dist) * this.speed; this.y += (dy / dist) * this.speed; }
+  }
+  draw() {
+    ctx.fillStyle = this.color;
+    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#300'; ctx.fillRect(this.x - this.radius, this.y - this.radius - 6, this.radius * 2, 4);
+    ctx.fillStyle = '#0f0'; ctx.fillRect(this.x - this.radius, this.y - this.radius - 6, (this.radius * 2) * (this.hp / this.maxHp), 4);
+  }
+}
+
+class Tower {
+  constructor(x, y, type) {
+    this.x = x; this.y = y; this.type = type;
+    const def = TOWER_DEFS[type];
+    this.range = def.range; this.damage = def.damage; this.rate = def.rate;
+    this.color = def.color; this.projColor = def.projColor;
+    this.projSpeed = def.projSpeed; this.aoe = def.aoe;
+    this.lastFire = 0; this.angle = 0;
+  }
+  update(time) {
+    let target = null, maxWp = -1, minDistToNext = Infinity;
+    for (const e of enemies) {
+      if (e.dead || e.reachedEnd || e.wpIndex >= WAYPOINTS.length) continue;
+      const d = Math.hypot(e.x - this.x, e.y - this.y);
+      if (d <= this.range) {
+        if (e.wpIndex > maxWp) {
+          maxWp = e.wpIndex;
+          minDistToNext = Math.hypot(WAYPOINTS[e.wpIndex].x - e.x, WAYPOINTS[e.wpIndex].y - e.y);
+          target = e;
+        } else if (e.wpIndex === maxWp) {
+          const distToNext = Math.hypot(WAYPOINTS[e.wpIndex].x - e.x, WAYPOINTS[e.wpIndex].y - e.y);
+          if (distToNext < minDistToNext) { minDistToNext = distToNext; target = e; }
+        }
+      }
+    }
+    if (target) {
+      this.angle = Math.atan2(target.y - this.y, target.x - this.x);
+      if (time - this.lastFire > this.rate) {
+        this.lastFire = time;
+        projectiles.push(new Projectile(this.x, this.y, target, this.damage, this.projSpeed, this.projColor, this.aoe));
+      }
+    }
+  }
+  draw() {
+    ctx.fillStyle = this.color;
+    ctx.fillRect(this.x - 15, this.y - 15, 30, 30);
+    ctx.strokeStyle = '#000'; ctx.strokeRect(this.x - 15, this.y - 15, 30, 30);
+    ctx.save(); ctx.translate(this.x, this.y); ctx.rotate(this.angle);
+    ctx.fillStyle = '#222'; ctx.fillRect(0, -3, 20, 6);
+    ctx.restore();
+  }
+}
+
+class Projectile {
+  constructor(x, y, target, damage, speed, color, aoe) {
+    this.x = x; this.y = y; this.target = target;
+    this.damage = damage; this.speed = speed;
+    this.color = color; this.aoe = aoe; this.dead = false;
+  }
+  update() {
+    if (this.target.dead || this.target.reachedEnd) { this.dead = true; return; }
+    const dx = this.target.x - this.x, dy = this.target.y - this.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < this.speed) this.hit();
+    else { this.x += (dx / dist) * this.speed; this.y += (dy / dist) * this.speed; }
+  }
+  hit() {
+    this.dead = true;
+    if (this.aoe > 0) {
+      for (const e of enemies) {
+        if (!e.dead && !e.reachedEnd && Math.hypot(e.x - this.target.x, e.y - this.target.y) <= this.aoe) e.hp -= this.damage;
+      }
+    } else { this.target.hp -= this.damage; }
+  }
+  draw() {
+    ctx.fillStyle = this.color;
+    ctx.beginPath(); ctx.arc(this.x, this.y, 4, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function startWave() {
+  if (waveActive || gameOver) return;
+  wave++; waveActive = true; spawnQueue = [];
+  const hpMult = 1 + (wave - 1) * 0.25;
+  if (wave === 1) { for(let i=0; i<6; i++) spawnQueue.push('goblin'); }
+  else if (wave === 2) { for(let i=0; i<8; i++) spawnQueue.push('goblin'); for(let i=0; i<3; i++) spawnQueue.push('orc'); }
+  else if (wave === 3) { for(let i=0; i<5; i++) spawnQueue.push('orc'); spawnQueue.push('troll'); }
+  else {
+    for(let i=0; i<5+wave; i++) spawnQueue.push('goblin');
+    for(let i=0; i<2+Math.floor(wave/2); i++) spawnQueue.push('orc');
+    for(let i=0; i<Math.floor(wave/3); i++) spawnQueue.push('troll');
+  }
+  spawnTimer = 0;
+}
+
+function update(dt, time) {
+  if (waveActive && spawnQueue.length > 0) {
+    spawnTimer += dt;
+    if (spawnTimer > 700) {
+      spawnTimer = 0;
+      const hpMult = 1 + (wave - 1) * 0.25;
+      enemies.push(new Enemy(spawnQueue.shift(), hpMult));
+    }
+  } else if (waveActive && spawnQueue.length === 0 && enemies.length === 0) {
+    waveActive = false; gold += 50 + wave * 15;
+  }
+
+  for (const e of enemies) {
+    e.update();
+    if (e.hp <= 0 && !e.dead) { e.dead = true; gold += e.reward; }
+    if (e.reachedEnd && !e.dead) {
+      e.dead = true; kingHP -= 10;
+      if (kingHP <= 0) { kingHP = 0; gameOver = true; document.getElementById('restartBtn').style.display = 'inline-block'; }
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+
+  for (const t of towers) t.update(time);
+  for (const p of projectiles) p.update();
+  projectiles = projectiles.filter(p => !p.dead);
+  updateUI();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  for (let r = 0; r < MAP.length; r++) {
+    for (let c = 0; c < MAP[0].length; c++) {
+      ctx.fillStyle = MAP[r][c] === 1 ? '#c2a670' : MAP[r][c] === 2 ? '#ffd700' : '#3a5f3a';
+      ctx.fillRect(c * TILE, r * TILE, TILE, TILE);
+      ctx.strokeStyle = '#2d4a2d'; ctx.strokeRect(c * TILE, r * TILE, TILE, TILE);
+    }
+  }
+  
+  ctx.fillStyle = '#000'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('К', 14 * TILE + TILE/2, 0 * TILE + TILE/2 + 7);
+
+  for (const t of towers) t.draw();
+  for (const e of enemies) e.draw();
+  for (const p of projectiles) p.draw();
+
+  if (selectedTower) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(selectedTower.x, selectedTower.y, selectedTower.range, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0,0,0,0.8)'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#f00'; ctx.font = 'bold 48px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('КОРОЛЬ ПАЛ', canvas.width/2, canvas.height/2);
+  }
+}
+
+function loop(time) {
+  if (!lastTime) lastTime = time;
+  const dt = time - lastTime; lastTime = time;
+  if (!gameOver) update(dt, time);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function updateUI() {
+  document.getElementById('gold').textContent = gold;
+  document.getElementById('hp').textContent = kingHP;
+  document.getElementById('wave').textContent = wave;
+}
+
+canvas.addEventListener('click', (e) => {
+  if (gameOver) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  const c = Math.floor(x / TILE), r = Math.floor(y / TILE);
+
+  if (selectedTowerType) {
+    if (MAP[r][c] === 0 && !towers.find(t => t.x === c * TILE + TILE/2 && t.y === r * TILE + TILE/2)) {
+      const def = TOWER_DEFS[selectedTowerType];
+      if (gold >= def.cost) {
+        gold -= def.cost;
+        towers.push(new Tower(c * TILE + TILE/2, r * TILE + TILE/2, selectedTowerType));
+      }
+    }
+  } else {
+    selectedTower = towers.find(t => Math.hypot(t.x - x, t.y - y) < 20) || null;
+    document.getElementById('sellBtn').style.display = selectedTower ? 'inline-block' : 'none';
+  }
+});
+
+document.querySelectorAll('.tower-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tower-btn').forEach(b => b.classList.remove('active'));
+    if (selectedTowerType === btn.dataset.type) { selectedTowerType = null; }
+    else { selectedTowerType = btn.dataset.type; btn.classList.add('active'); }
+    selectedTower = null; document.getElementById('sellBtn').style.display = 'none';
+  });
+});
+
+document.getElementById('startBtn').addEventListener('click', startWave);
+document.getElementById('restartBtn').addEventListener('click', () => location.reload());
+document.getElementById('sellBtn').addEventListener('click', () => {
+  if (selectedTower) {
+    gold += Math.floor(TOWER_DEFS[selectedTower.type].cost / 2);
+    towers = towers.filter(t => t !== selectedTower);
+    selectedTower = null; document.getElementById('sellBtn').style.display = 'none';
+  }
+});
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
